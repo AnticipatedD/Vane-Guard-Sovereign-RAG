@@ -2,31 +2,20 @@
  * Imports model data from the Unified Catalog and saves as JSON files.
  *
  * Usage:
- *
  *   Option 1: Import from a local JSON file (exported from dashboard)
  *     npx tsx bin/fetch-catalog-models.ts --file catalog-export.json
  *
  *   Option 2: Fetch from API
  *     CLOUDFLARE_API_TOKEN=xxx CLOUDFLARE_ACCOUNT_ID=yyy npx tsx bin/fetch-catalog-models.ts
  *
- *   The API fetch uses two passes:
- *     1. Paginated list endpoint to get all model IDs
- *     2. Individual detail endpoint for each model (has full examples, schemas, code snippets)
- *
- *   Set CF_API_BASE_URL to override the API base (defaults to https://api.cloudflare.com).
- *
- * To export from the dashboard:
- *   1. Open browser devtools Network tab
- *   2. Go to Workers AI > Models in the dashboard
- *   3. Find the request to /ai/catalog/models
- *   4. Copy the response JSON and save to a file
- *   5. Run: npx tsx bin/fetch-catalog-models.ts --file your-export.json
+ *   Option 3: Offline / cached fallback mode
+ *     npx tsx bin/fetch-catalog-models.ts --offline
  */
 
 import fs from "node:fs";
 import path from "node:path";
 
-interface CatalogModel {
+export interface CatalogModel {
 	model_id: string;
 	provider_id: string | null;
 	name: string;
@@ -62,12 +51,10 @@ interface CatalogModel {
 	private?: boolean;
 	created_at?: string;
 	updated_at?: string;
-	// Returned by the catalog API but not consumed by the docs site.
-	// Stripped before writing to disk.
 	pricing?: Record<string, unknown>;
 }
 
-interface CatalogListResponse {
+export interface CatalogListResponse {
 	success: boolean;
 	result: CatalogModel[];
 	result_info?: {
@@ -79,17 +66,61 @@ interface CatalogListResponse {
 	errors?: Array<{ message: string }>;
 }
 
-interface CatalogDetailResponse {
+export interface CatalogDetailResponse {
 	success: boolean;
 	result: CatalogModel;
 	errors?: Array<{ message: string }>;
 }
 
-const OUTPUT_DIR = path.join(process.cwd(), "src/content/catalog-models");
-const API_BASE_URL =
-	process.env.CF_API_BASE_URL || "https://api.cloudflare.com";
+export interface FetchCatalogOptions {
+	argv?: string[];
+	env?: Record<string, string | undefined>;
+	outputDir?: string;
+	apiBaseUrl?: string;
+	fetchImpl?: typeof fetch;
+}
+
+const DEFAULT_API_BASE_URL = "https://api.cloudflare.com";
 const PER_PAGE = 100;
 const CONCURRENCY = 5;
+
+const CREDENTIAL_QUERY_PARAMS = [
+	"X-Tos-Credential",
+	"X-Tos-Signature",
+	"X-Amz-Credential",
+	"X-Amz-Signature",
+	"X-Amz-Security-Token",
+	"X-Goog-Credential",
+	"X-Goog-Signature",
+	"Signature",
+	"_jwt",
+];
+
+const CREDENTIAL_QUERY_PATTERN = new RegExp(
+	`[?&](${CREDENTIAL_QUERY_PARAMS.join("|")})=`,
+	"i",
+);
+
+function resolveOutputDir(
+	env: Record<string, string | undefined>,
+	overrideDir?: string,
+): string {
+	if (overrideDir && overrideDir.trim()) {
+		return overrideDir.trim();
+	}
+	if (env.CATALOG_OUTPUT_DIR && env.CATALOG_OUTPUT_DIR.trim()) {
+		return env.CATALOG_OUTPUT_DIR.trim();
+	}
+	return path.join(process.cwd(), "src/content/catalog-models");
+}
+
+function resolveApiBaseUrl(
+	env: Record<string, string | undefined>,
+	overrideBaseUrl?: string,
+): string {
+	const raw = overrideBaseUrl || env.CF_API_BASE_URL || DEFAULT_API_BASE_URL;
+	return raw.replace(/\/+$/, "");
+}
 
 function getPlannedDeprecationDate(model: CatalogModel): string | undefined {
 	const metadata = model.metadata as Record<string, unknown> | undefined;
@@ -102,42 +133,37 @@ function isDeprecated(model: CatalogModel): boolean {
 	if (!plannedDeprecationDate) {
 		return false;
 	}
-
 	const timestamp = new Date(plannedDeprecationDate).getTime();
 	return !Number.isNaN(timestamp) && Date.now() > timestamp;
 }
 
-function parseArgs(): { file?: string } {
-	const args = process.argv.slice(2);
-	const fileIndex = args.indexOf("--file");
-	if (fileIndex !== -1 && args[fileIndex + 1]) {
-		return { file: args[fileIndex + 1] };
-	}
-	return {};
+function parseArgs(argv: string[]): { file?: string; offline: boolean } {
+	const fileIndex = argv.indexOf("--file");
+	const file =
+		fileIndex !== -1 && argv[fileIndex + 1] ? argv[fileIndex + 1] : undefined;
+	const offline = argv.includes("--soft") || argv.includes("--offline");
+	return { file, offline };
 }
 
-async function loadFromFile(filePath: string): Promise<CatalogModel[]> {
+export async function loadFromFile(filePath: string): Promise<CatalogModel[]> {
 	console.log(`Loading models from file: ${filePath}`);
 
 	if (!fs.existsSync(filePath)) {
-		console.error(`Error: File not found: ${filePath}`);
-		process.exit(1);
+		throw new Error(`File not found: ${filePath}`);
 	}
 
 	const content = fs.readFileSync(filePath, "utf-8");
 	const data = JSON.parse(content) as CatalogListResponse | CatalogModel[];
 
-	// Handle both array format and API response format
 	let models: CatalogModel[];
 	if (Array.isArray(data)) {
 		models = data;
-	} else if (data.result) {
+	} else if (data && Array.isArray(data.result)) {
 		models = data.result;
 	} else {
-		console.error(
-			"Error: Unrecognized file format. Expected array or API response with 'result' field.",
+		throw new Error(
+			"Unrecognized file format. Expected array or API response with 'result' field.",
 		);
-		process.exit(1);
 	}
 
 	const publicModels = models.filter((m) => !m.private);
@@ -150,6 +176,7 @@ async function loadFromFile(filePath: string): Promise<CatalogModel[]> {
 	]
 		.filter(Boolean)
 		.join(", ");
+
 	console.log(
 		`  Loaded ${models.length} models${skippedNotes ? ` (${skippedNotes})` : ""}`,
 	);
@@ -163,42 +190,41 @@ function getApiHeaders(token: string): Record<string, string> {
 	};
 }
 
-async function fetchModelList(
+export async function fetchModelList(
 	accountId: string,
 	token: string,
+	apiBaseUrl: string = DEFAULT_API_BASE_URL,
+	fetchImpl: typeof fetch = fetch,
 ): Promise<string[]> {
 	const modelIds: string[] = [];
 	let page = 1;
 	let hasMore = true;
 
 	console.log("Fetching model list from Unified Catalog API...");
-	console.log(`  Base URL: ${API_BASE_URL}`);
+	console.log(`  Base URL: ${apiBaseUrl}`);
 
 	while (hasMore) {
-		const url = `${API_BASE_URL}/client/v4/accounts/${accountId}/ai/catalog/models?page=${page}&per_page=${PER_PAGE}`;
-
-		const response = await fetch(url, {
+		const url = `${apiBaseUrl}/client/v4/accounts/${accountId}/ai/catalog/models?page=${page}&per_page=${PER_PAGE}`;
+		const response = await fetchImpl(url, {
 			headers: getApiHeaders(token),
 		});
 
 		if (!response.ok) {
-			console.error(
-				`API request failed: ${response.status} ${response.statusText}`,
+			const text = await response.text().catch(() => "");
+			throw new Error(
+				`API request failed: ${response.status} ${response.statusText}${text ? ` - ${text}` : ""}`,
 			);
-			const text = await response.text();
-			console.error(text);
-			process.exit(1);
 		}
 
 		const data = (await response.json()) as CatalogListResponse;
-
 		if (!data.success) {
-			console.error("API returned error:", data.errors);
-			process.exit(1);
+			throw new Error(
+				`API returned error: ${JSON.stringify(data.errors ?? [])}`,
+			);
 		}
 
 		let skippedPrivate = 0;
-		for (const model of data.result) {
+		for (const model of data.result ?? []) {
 			if (model.private) {
 				skippedPrivate++;
 				continue;
@@ -206,78 +232,87 @@ async function fetchModelList(
 			modelIds.push(model.model_id);
 		}
 
-		const { count, total_count } = data.result_info!;
+		const count = data.result_info?.count ?? modelIds.length;
+		const totalCount = data.result_info?.total_count ?? modelIds.length;
 		const privateNote =
 			skippedPrivate > 0 ? ` (${skippedPrivate} private skipped)` : "";
 		console.log(
-			`  Page ${page}: ${count} models (${modelIds.length}/${total_count})${privateNote}`,
+			`  Page ${page}: ${count} models (${modelIds.length}/${totalCount})${privateNote}`,
 		);
 
-		hasMore = modelIds.length < total_count;
+		hasMore = modelIds.length < totalCount;
 		page++;
 	}
 
 	return modelIds;
 }
 
-async function fetchModelDetail(
+export async function fetchModelDetail(
 	accountId: string,
 	token: string,
 	modelId: string,
+	apiBaseUrl: string = DEFAULT_API_BASE_URL,
+	fetchImpl: typeof fetch = fetch,
 ): Promise<CatalogModel | null> {
-	const encoded = encodeURIComponent(modelId);
-	const url = `${API_BASE_URL}/client/v4/accounts/${accountId}/ai/catalog/models/${encoded}`;
+	try {
+		const encoded = encodeURIComponent(modelId);
+		const url = `${apiBaseUrl}/client/v4/accounts/${accountId}/ai/catalog/models/${encoded}`;
+		const response = await fetchImpl(url, {
+			headers: getApiHeaders(token),
+		});
 
-	const response = await fetch(url, {
-		headers: getApiHeaders(token),
-	});
+		if (!response.ok) {
+			console.error(`  Failed to fetch ${modelId}: ${response.status}`);
+			return null;
+		}
 
-	if (!response.ok) {
-		console.error(`  Failed to fetch ${modelId}: ${response.status}`);
+		const data = (await response.json()) as CatalogDetailResponse;
+		if (!data.success || !data.result) {
+			console.error(`  Error fetching ${modelId}:`, data.errors);
+			return null;
+		}
+
+		return data.result;
+	} catch (err) {
+		console.error(`  Network error fetching ${modelId}:`, err);
 		return null;
 	}
-
-	const data = (await response.json()) as CatalogDetailResponse;
-
-	if (!data.success) {
-		console.error(`  Error fetching ${modelId}:`, data.errors);
-		return null;
-	}
-
-	return data.result;
 }
 
-async function fetchFromApi(): Promise<CatalogModel[]> {
-	const API_TOKEN = process.env.CLOUDFLARE_API_TOKEN;
-	const ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID;
+export async function fetchFromApi(
+	options: FetchCatalogOptions = {},
+): Promise<CatalogModel[]> {
+	const env = options.env ?? process.env;
+	const apiToken = env.CLOUDFLARE_API_TOKEN;
+	const accountId = env.CLOUDFLARE_ACCOUNT_ID;
+	const apiBaseUrl = resolveApiBaseUrl(env, options.apiBaseUrl);
+	const fetchImpl = options.fetchImpl ?? fetch;
 
-	if (!API_TOKEN || !ACCOUNT_ID) {
-		console.error(
-			"Error: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID environment variables are required",
+	if (!apiToken || !accountId) {
+		throw new Error(
+			"CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID environment variables are required",
 		);
-		console.error(
-			"\nAlternatively, use --file to import from a local JSON export:",
-		);
-		console.error(
-			"  npx tsx bin/fetch-catalog-models.ts --file catalog-export.json",
-		);
-		process.exit(1);
 	}
 
-	// Pass 1: get all model IDs from the list endpoint
-	const modelIds = await fetchModelList(ACCOUNT_ID, API_TOKEN);
+	const modelIds = await fetchModelList(
+		accountId,
+		apiToken,
+		apiBaseUrl,
+		fetchImpl,
+	);
 	console.log(
 		`\nFetching ${modelIds.length} model details (concurrency: ${CONCURRENCY})...`,
 	);
 
-	// Pass 2: fetch full details for each model
 	const models: CatalogModel[] = [];
 	const failed: string[] = [];
 
 	for (let i = 0; i < modelIds.length; i += CONCURRENCY) {
 		const batch = modelIds.slice(i, i + CONCURRENCY);
 		const results = await Promise.all(
-			batch.map((id) => fetchModelDetail(ACCOUNT_ID, API_TOKEN, id)),
+			batch.map((id) =>
+				fetchModelDetail(accountId, apiToken, id, apiBaseUrl, fetchImpl),
+			),
 		);
 
 		for (let j = 0; j < results.length; j++) {
@@ -305,24 +340,7 @@ async function fetchFromApi(): Promise<CatalogModel[]> {
 	return models;
 }
 
-const CREDENTIAL_QUERY_PARAMS = [
-	"X-Tos-Credential",
-	"X-Tos-Signature",
-	"X-Amz-Credential",
-	"X-Amz-Signature",
-	"X-Amz-Security-Token",
-	"X-Goog-Credential",
-	"X-Goog-Signature",
-	"Signature",
-	"_jwt",
-];
-
-const CREDENTIAL_QUERY_PATTERN = new RegExp(
-	`[?&](${CREDENTIAL_QUERY_PARAMS.join("|")})=`,
-	"i",
-);
-
-function redactCredentialUrls<T>(value: T): T {
+export function redactCredentialUrls<T>(value: T): T {
 	if (typeof value === "string") {
 		if (value.startsWith("http") && CREDENTIAL_QUERY_PATTERN.test(value)) {
 			const queryIndex = value.indexOf("?");
@@ -350,7 +368,7 @@ function stringifyAsciiSafe(value: unknown, indent: string): string {
 	);
 }
 
-function getModelFileName(modelId: string): string {
+export function getModelFileName(modelId: string): string {
 	const parts = modelId.split("/");
 	if (parts.length >= 3) {
 		return parts[2];
@@ -358,15 +376,18 @@ function getModelFileName(modelId: string): string {
 	return modelId.replace(/[@/]/g, "-").replace(/^-+/, "");
 }
 
-function writeModels(models: CatalogModel[]): void {
-	if (!fs.existsSync(OUTPUT_DIR)) {
-		fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+export function writeModels(
+	models: CatalogModel[],
+	outputDir: string = resolveOutputDir(process.env),
+): number {
+	if (!fs.existsSync(outputDir)) {
+		fs.mkdirSync(outputDir, { recursive: true });
 	}
 
-	const existingFiles = fs.readdirSync(OUTPUT_DIR);
+	const existingFiles = fs.readdirSync(outputDir);
 	for (const file of existingFiles) {
 		if (file !== ".gitkeep") {
-			fs.unlinkSync(path.join(OUTPUT_DIR, file));
+			fs.unlinkSync(path.join(outputDir, file));
 		}
 	}
 
@@ -385,15 +406,17 @@ function writeModels(models: CatalogModel[]): void {
 			continue;
 		}
 
-		model.name = model.name.trim();
-		model.description = model.description.trim();
+		const sanitized: CatalogModel = {
+			...model,
+			name: typeof model.name === "string" ? model.name.trim() : "",
+			description:
+				typeof model.description === "string" ? model.description.trim() : "",
+		};
+		delete sanitized.pricing;
 
-		delete model.pricing;
-
-		const redacted = redactCredentialUrls(model);
-
+		const redacted = redactCredentialUrls(sanitized);
 		const fileName = getModelFileName(model.model_id);
-		const filePath = path.join(OUTPUT_DIR, `${fileName}.json`);
+		const filePath = path.join(outputDir, `${fileName}.json`);
 
 		fs.writeFileSync(
 			filePath,
@@ -411,42 +434,53 @@ function writeModels(models: CatalogModel[]): void {
 	if (skippedDeprecated.length > 0) {
 		console.log(`  Skipped (deprecated): ${skippedDeprecated.length}`);
 	}
-	console.log(`  Output: ${OUTPUT_DIR}`);
+	console.log(`  Output: ${outputDir}`);
+	return written;
 }
 
-async function main() {
-	const args = parseArgs();
-	const isSoftMode = process.argv.includes("--soft") || process.argv.includes("--offline");
+export async function runCatalogImport(
+	options: FetchCatalogOptions = {},
+): Promise<number> {
+	const argv = options.argv ?? process.argv.slice(2);
+	const env = options.env ?? process.env;
+	const outputDir = resolveOutputDir(env, options.outputDir);
+	const args = parseArgs(argv);
 
 	let models: CatalogModel[] = [];
 
 	if (args.file) {
 		models = await loadFromFile(args.file);
-	} else if (!process.env.CLOUDFLARE_API_TOKEN || !process.env.CLOUDFLARE_ACCOUNT_ID) {
-		if (isSoftMode || (fs.existsSync(OUTPUT_DIR) && fs.readdirSync(OUTPUT_DIR).length > 0)) {
-			console.log("Notice: Cloudflare API credentials not found, but soft/offline mode is active or cached models exist. Skipping catalog fetch.");
-			return;
+	} else if (!env.CLOUDFLARE_API_TOKEN || !env.CLOUDFLARE_ACCOUNT_ID) {
+		const hasCachedModels =
+			fs.existsSync(outputDir) &&
+			fs.readdirSync(outputDir).some((entry) => entry !== ".gitkeep");
+		if (args.offline || hasCachedModels) {
+			console.log(
+				"Notice: Cloudflare API credentials not found, but offline/soft mode is active or cached models exist. Skipping catalog fetch.",
+			);
+			return 0;
 		}
-		console.error(
-			"Error: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID environment variables are required",
+		throw new Error(
+			"CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID environment variables are required. Use --file or --offline for local/offline runs.",
 		);
-		console.error(
-			"\nAlternatively, use --file to import from a local JSON export or pass --soft:",
-		);
-		console.error(
-			"  npx tsx bin/fetch-catalog-models.ts --file catalog-export.json --soft",
-		);
-		process.exit(1);
 	} else {
-		models = await fetchFromApi();
+		models = await fetchFromApi({ ...options, env });
 	}
 
 	if (models.length > 0) {
-		writeModels(models);
+		return writeModels(models, outputDir);
 	}
+	return 0;
 }
 
-main().catch((err) => {
-	console.error("Unexpected error:", err);
-	process.exit(1);
-});
+const isDirectExecution =
+	typeof process !== "undefined" &&
+	Array.isArray(process.argv) &&
+	process.argv[1]?.endsWith("fetch-catalog-models.ts");
+
+if (isDirectExecution) {
+	runCatalogImport().catch((err) => {
+		console.error("Unexpected error:", err instanceof Error ? err.message : err);
+		process.exit(1);
+	});
+}
